@@ -17,7 +17,7 @@ public class BillService : IBillService
 {
     /// <summary>
     /// 批量创建（<see cref="CreateBillsAsync"/>）每批提交的账单条数：太小则往返多，
-    /// 太大则一个事务里的语句多、一批失败后退回逐条保存的代价也大
+    /// 太大则一个事务里的语句多、一批失败后要拆开重试的账单也多
     /// </summary>
     public const int BatchSize = 200;
 
@@ -530,45 +530,66 @@ public class BillService : IBillService
     }
 
     /// <summary>
-    /// 提交一批账单（一次 SaveChanges，一个事务）。整批保存失败时退回逐条保存，
+    /// 提交一批账单（一次 SaveChanges，一个事务）。整批保存失败时对半拆开、两半各自再试，一路拆到单条为止，
     /// 只让真正被数据库拒绝的账单失败，其余照常入库——与逐条创建的「部分成功」语义一致。
+    /// <para>
+    /// 为什么不是逐条重试：云端数据库每次保存都是一次网络往返，一批 200 条逐条重试要多花十几秒
+    /// （线上实测：1403 条里混 1 条坏账单，3 秒 → 15 秒）。二分只需 O(坏账单数 × log₂批大小) 次保存，
+    /// 200 条里 1 条坏账单约 17 次；代价是几乎每条账单都被拒绝的极端情形下，保存次数约翻倍（2n − 1 次，逐条是 n + 1 次）。
+    /// </para>
+    /// <para>
+    /// 不能用「左半边成功了，坏账单就一定在右半边」的排除法省掉对右半边的尝试：死锁 / 连接闪断这类偶发失败
+    /// 也会让整批失败，那时右半边其实没问题，排除法会把没毛病的账单误判成失败。每一半都老老实实再保存一次。
+    /// </para>
     /// </summary>
     private async Task SaveChunkAsync(List<(int Index, Bill Bill)> chunk, List<BillBatchFailure> failures)
     {
+        await SaveRangeAsync(chunk, 0, chunk.Count, failures);
+    }
+
+    /// <summary>
+    /// 尝试保存 <paramref name="items"/> 中从 <paramref name="start"/> 起的 <paramref name="count"/> 条；
+    /// 失败就对半拆开，两半各自递归（递归深度 ≤ ⌈log₂批大小⌉）。单条还失败，就记为这一条的失败。
+    /// </summary>
+    private async Task SaveRangeAsync(
+        List<(int Index, Bill Bill)> items, int start, int count, List<BillBatchFailure> failures)
+    {
+        var range = items.GetRange(start, count);
+        var bills = range.Select(item => item.Bill).ToList();
+
         try
         {
-            _context.Bills.AddRange(chunk.Select(item => item.Bill));
+            _context.Bills.AddRange(bills);
             await _context.SaveChangesAsync();
-            Detach(chunk.Select(item => item.Bill));
+            Detach(bills);
             return;
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "整批保存 {Count} 条账单失败，退回逐条保存以找出出问题的账单", chunk.Count);
-        }
+            // ApplicationDbContext 在 DbUpdateException 时已经丢弃了待提交的实体；这里再摘一次，是为了别的异常也不留残留——
+            // 失败的实体留在 Added 状态，会连累之后的每一次保存
+            Detach(bills);
 
-        // ApplicationDbContext 在 DbUpdateException 时已经丢弃了待提交的实体；这里再摘一次，是为了别的异常也不留残留——
-        // 失败的实体留在 Added 状态，会连累下面逐条保存的每一次提交
-        Detach(chunk.Select(item => item.Bill));
-
-        foreach (var (index, bill) in chunk)
-        {
-            try
+            if (count == 1)
             {
-                _context.Bills.Add(bill);
-                await _context.SaveChangesAsync();
-            }
-            catch (Exception ex)
-            {
+                var bill = bills[0];
                 _logger.LogError(ex, "创建账单失败，用户: {UserId}, 金额: {Amount}, 分类: {CategoryId}",
                     bill.UserId, bill.Amount, bill.CategoryId);
-                failures.Add(new BillBatchFailure(index, ex));
+                failures.Add(new BillBatchFailure(range[0].Index, ex));
+                return;
             }
-            finally
+
+            // 只在最外层（整批）失败时记一条警告：往下拆分过程中的中间失败不逐层记（EF 自己也会记失败的命令），免得刷屏
+            if (count == items.Count)
             {
-                Detach([bill]);
+                _logger.LogWarning(ex, "整批保存 {Count} 条账单失败，对半拆开逐步定位出问题的账单", count);
             }
         }
+
+        // 在 catch 之外递归：不在异常处理块里 await 嵌套的保存
+        var half = count / 2;
+        await SaveRangeAsync(items, start, half, failures);
+        await SaveRangeAsync(items, start + half, count - half, failures);
     }
 
     /// <summary>

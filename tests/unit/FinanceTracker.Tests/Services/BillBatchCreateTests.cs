@@ -12,6 +12,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 using Xunit.Abstractions;
@@ -115,15 +116,45 @@ public sealed class BillBatchCreateTests : IAsyncLifetime
     {
         public const string Message = "模拟：数据库拒绝了这条账单";
 
+        private int _saveAttempts;
+
+        /// <summary>保存被调用的次数（成功的和被拒绝的都算）。真实的云端数据库里每次保存至少是一次往返，所以它就是耗时的量纲</summary>
+        public int SaveAttempts => _saveAttempts;
+
         public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
             DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
         {
+            Interlocked.Increment(ref _saveAttempts);
+
             var poisoned = eventData.Context!.ChangeTracker.Entries<Bill>()
                 .Any(entry => entry.State == EntityState.Added && entry.Entity.Amount == PoisonAmount);
 
             if (poisoned)
             {
                 throw new DbUpdateException(Message);
+            }
+
+            return new ValueTask<InterceptionResult<int>>(result);
+        }
+    }
+
+    /// <summary>
+    /// 模拟「偶发的整批失败」（死锁 / 连接闪断之类——账单本身没问题）：前 <c>failFirst</c> 次保存无条件失败，之后一切正常。
+    /// 用来确认重试逻辑不会靠「排除法」把没毛病的账单误判成坏账单
+    /// </summary>
+    private sealed class FlakyInterceptor : SaveChangesInterceptor
+    {
+        private readonly int _failFirst;
+        private int _calls;
+
+        public FlakyInterceptor(int failFirst) => _failFirst = failFirst;
+
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Increment(ref _calls) <= _failFirst)
+            {
+                throw new DbUpdateException("模拟：偶发失败");
             }
 
             return new ValueTask<InterceptionResult<int>>(result);
@@ -343,7 +374,7 @@ public sealed class BillBatchCreateTests : IAsyncLifetime
         var service = CreateService(context);
         var bills = NewBills(BillService.BatchSize * 2 + 50);
 
-        // 两条坏账单分处不同的批：第一批、第二批各退回逐条保存一次，第三批整批保存
+        // 两条坏账单分处不同的批：第一批、第二批各用二分查找定位一次，第三批整批保存
         const int firstPoisonIndex = 123;
         const int secondPoisonIndex = 300;
         bills[firstPoisonIndex].Amount = PoisonAmount;
@@ -376,6 +407,151 @@ public sealed class BillBatchCreateTests : IAsyncLifetime
         var saved = await service.CreateBillAsync(NewBill(amount: 77m));
         Assert.NotEqual(Guid.Empty, saved.Id);
         Assert.Equal(30, await CountBillsAsync());
+    }
+
+    // ───────────────────────── 整批失败后：二分查找坏账单 ─────────────────────────
+    //
+    // 线上实测（PostgreSQL，每次保存都是一次网络往返）：1403 条里混 1 条坏账单，3 秒 → 15 秒——
+    // 整批失败后逐条重试，那一批的 200 条要各保存一次（200 次往返）。改成对半拆开、逐步定位，
+    // 保存次数从 O(批大小) 降到 O(坏账单数 × log₂批大小)。
+
+    [Fact]
+    public async Task 批量创建_一批里只有一条坏账单_二分定位_保存次数是对数级_不是逐条()
+    {
+        var poison = new PoisonRowInterceptor();
+        await using var context = CreateContext(poison);
+        var logger = new ListLogger<BillService>();
+        var service = new BillService(context, logger);
+        var bills = NewBills(BillService.BatchSize);
+        const int poisonIndex = 137;
+        bills[poisonIndex].Amount = PoisonAmount;
+
+        var result = await service.CreateBillsAsync(bills);
+
+        Assert.Equal(bills.Count - 1, result.SuccessCount);
+        Assert.Equal([poisonIndex], result.Failures.Select(f => f.Index));
+        Assert.Equal(bills.Count - 1, await CountBillsAsync());
+
+        // 逐条重试要 201 次保存（1 次整批 + 200 次逐条）；二分每拆一层最多试两半，共 1 + 2 × ⌈log₂200⌉ = 17 次
+        var maxAttempts = 1 + 2 * (int)Math.Ceiling(Math.Log2(BillService.BatchSize));
+        _output.WriteLine(
+            $"{BillService.BatchSize} 条里 1 条坏账单：保存 {poison.SaveAttempts} 次（二分上限 {maxAttempts}；逐条重试是 {BillService.BatchSize + 1} 次）");
+        Assert.InRange(poison.SaveAttempts, 2, maxAttempts);
+
+        // 日志不被逐层的中间失败刷屏：整批失败记 1 条警告，真正出问题的那条账单记 1 条错误
+        Assert.Single(logger.Entries, e => e.Level == LogLevel.Warning);
+        Assert.Single(logger.Entries, e => e.Level == LogLevel.Error);
+    }
+
+    [Fact]
+    public async Task 批量创建_坏账单散落在各种位置_相邻的_首尾的_跨批的_恰好是它们失败()
+    {
+        var poison = new PoisonRowInterceptor();
+        await using var context = CreateContext(poison);
+        var bills = NewBills(BillService.BatchSize * 2 + 50); // 450 条：200 / 200 / 50 三批
+
+        // 0、1：首批开头相邻的两条；99、100：首批对半拆开的分界线两侧；199 / 200：首批最后一条与第二批第一条；449：最后一条
+        int[] poisonIndexes = [0, 1, 99, 100, 199, 200, 449];
+        foreach (var index in poisonIndexes)
+        {
+            bills[index].Amount = PoisonAmount;
+        }
+
+        var result = await CreateService(context).CreateBillsAsync(bills);
+
+        Assert.Equal(bills.Count - poisonIndexes.Length, result.SuccessCount);
+        Assert.Equal(poisonIndexes, result.Failures.Select(f => f.Index));
+        Assert.All(result.Failures, failure => Assert.IsType<DbUpdateException>(failure.Error));
+        Assert.Empty(context.ChangeTracker.Entries<Bill>());
+
+        // 入库的正好是没被拒绝的那些：每条账单的交易时间（NewBills 里按下标错开分钟）各不相同，可以逐条对上
+        var expectedTicks = Enumerable.Range(0, bills.Count)
+            .Except(poisonIndexes)
+            .Select(i => new DateTime(2026, 3, 1, 8, 0, 0, DateTimeKind.Utc).AddMinutes(i).Ticks)
+            .Order()
+            .ToList();
+        var savedTicks = (await _db.Context.Bills.AsNoTracking().IgnoreQueryFilters().Select(b => b.TransactionTime).ToListAsync())
+            .Select(time => time.Ticks)
+            .Order()
+            .ToList();
+        Assert.Equal(expectedTicks, savedTicks);
+    }
+
+    [Fact]
+    public async Task 批量创建_二分边界_各种批大小下坏账单在任意位置_都恰好只有它失败()
+    {
+        await using var context = CreateContext(new PoisonRowInterceptor());
+        var service = CreateService(context);
+        var mismatches = new List<string>();
+
+        // 奇数 / 偶数 / 2 的幂 / 刚好比 2 的幂多一条：拆分点的取整最容易在这些大小上差一条
+        foreach (var size in new[] { 1, 2, 3, 4, 5, 7, 8, 9, 16, 17 })
+        {
+            for (var poisonIndex = 0; poisonIndex < size; poisonIndex++)
+            {
+                await _db.Context.Bills.IgnoreQueryFilters().ExecuteDeleteAsync();
+
+                var bills = NewBills(size);
+                bills[poisonIndex].Amount = PoisonAmount;
+
+                var result = await service.CreateBillsAsync(bills);
+                var saved = await CountBillsAsync();
+
+                if (!result.Failures.Select(f => f.Index).SequenceEqual([poisonIndex])
+                    || result.SuccessCount != size - 1
+                    || saved != size - 1)
+                {
+                    mismatches.Add(
+                        $"批大小 {size}、坏账单在第 {poisonIndex} 条：失败下标 [{string.Join(",", result.Failures.Select(f => f.Index))}]，" +
+                        $"成功 {result.SuccessCount}，入库 {saved}");
+                }
+            }
+        }
+
+        Assert.Empty(mismatches);
+    }
+
+    [Fact]
+    public async Task 批量创建_整批都被拒绝_逐条失败_保存次数是二叉树的节点数()
+    {
+        var poison = new PoisonRowInterceptor();
+        await using var context = CreateContext(poison);
+        var bills = NewBills(7);
+        foreach (var bill in bills)
+        {
+            bill.Amount = PoisonAmount;
+        }
+
+        var result = await CreateService(context).CreateBillsAsync(bills);
+
+        Assert.Equal(0, result.SuccessCount);
+        Assert.Equal(Enumerable.Range(0, bills.Count), result.Failures.Select(f => f.Index));
+        Assert.Equal(0, await CountBillsAsync());
+        Assert.Empty(context.ChangeTracker.Entries<Bill>());
+
+        // 极端情形的代价：每一层拆开的两半都失败，7 个叶子的二叉树共 2 × 7 − 1 = 13 个节点、每个保存一次（逐条重试是 1 + 7 = 8 次）。
+        // 守住它，是为了日后改拆分策略时不会悄悄把极端情形的代价推高
+        Assert.Equal(2 * bills.Count - 1, poison.SaveAttempts);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task 批量创建_偶发的整批失败_账单本身没问题_重试后全部入库_不会被误判成坏账单(int failFirst)
+    {
+        // 死锁 / 连接闪断这类失败，重试就好了。不能靠「左半边成功，右半边就一定有坏账单」这种排除法下结论——
+        // 否则偶发失败会把没毛病的账单误记成失败（甚至漏存）
+        await using var context = CreateContext(new FlakyInterceptor(failFirst));
+        var bills = NewBills(BillService.BatchSize);
+
+        var result = await CreateService(context).CreateBillsAsync(bills);
+
+        Assert.Equal(bills.Count, result.SuccessCount);
+        Assert.Empty(result.Failures);
+        Assert.Equal(bills.Count, await CountBillsAsync());
+        Assert.Equal(bills.Count, await _db.Context.Bills.IgnoreQueryFilters().Select(b => b.Id).Distinct().CountAsync());
+        Assert.Empty(context.ChangeTracker.Entries<Bill>());
     }
 
     // ───────────────────────── 导入接口 ─────────────────────────
