@@ -1,3 +1,4 @@
+using FinanceTracker.Api.Services;
 using FinanceTracker.Core.Entities;
 using FinanceTracker.Core.Enums;
 using FinanceTracker.Core.Exceptions;
@@ -5,6 +6,7 @@ using FinanceTracker.Core.Interfaces;
 using FinanceTracker.Core.Models;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace FinanceTracker.Api.Controllers;
 
@@ -15,104 +17,35 @@ public class SyncController : BaseApiController
 {
     private readonly IApplicationDbContext _context;
     private readonly ILedgerMemberService _ledgerMemberService;
+    private readonly ILogger<SyncController> _logger;
 
-    public SyncController(IApplicationDbContext context, ILedgerMemberService ledgerMemberService)
+    /// <param name="logger">日志；可省略（单元测试直接 new 控制器时），省略时不记日志</param>
+    public SyncController(
+        IApplicationDbContext context,
+        ILedgerMemberService ledgerMemberService,
+        ILogger<SyncController>? logger = null)
     {
         _context = context;
         _ledgerMemberService = ledgerMemberService;
+        _logger = logger ?? NullLogger<SyncController>.Instance;
     }
 
     /// <summary>
-    /// 批量推送账单到云端，服务端按 UpdatedAt 做“后写入优先”冲突裁决
+    /// 批量推送账单到云端，服务端按 UpdatedAt 做“后写入优先”冲突裁决。
+    /// 账单按批处理（引用与写权限去重校验、一批一次保存），不会再因为账单多而拖过客户端的请求超时；
+    /// 单条账单失败（如外键 / 校验错误）只影响该条，不中止整批推送。处理细节见 <see cref="BillPushProcessor"/>。
     /// </summary>
     /// <param name="request">待推送的账单列表</param>
+    /// <param name="cancellationToken">请求被放弃（客户端超时 / 断开）时取消，不再继续处理剩下的账单</param>
     /// <returns>每个账单的冲突裁决结果</returns>
     [HttpPost("push")]
-    public async Task<IActionResult> Push([FromBody] SyncPushRequest request)
+    public async Task<IActionResult> Push([FromBody] SyncPushRequest request, CancellationToken cancellationToken = default)
     {
         var userId = GetUserId();
-        var results = new List<CloudSyncPushItemResult>();
-        var syncedCount = 0;
-        var failedCount = 0;
+        var processor = new BillPushProcessor(_context, _ledgerMemberService, _logger);
 
-        foreach (var dto in request?.Bills ?? new List<BillSyncDto>())
-        {
-            try
-            {
-                // 先补建账单引用的账本/分类/支付渠道（远端缺失时），避免 Bills 外键违例。
-                // 注意：补建必须在写权限校验之前——账本在云端尚不存在时（如账本推送曾失败），
-                // 校验会因"账本不存在"抛异常导致该账单永远无法推送；补建仅会以推送者身份
-                // 创建全新账本（已存在的账本不会被创建），不存在越权风险。
-                await dto.EnsureLedgerExistsAsync(_context, userId);
-                await dto.EnsureCategoryExistsAsync(_context, userId);
-                await dto.EnsurePaymentChannelExistsAsync(_context, userId);
-
-                if (dto.LedgerId.HasValue && dto.LedgerId.Value != Guid.Empty)
-                {
-                    // 共享账本写权限校验：Viewer/非成员不能把账单归属到共享账本
-                    await _ledgerMemberService.EnsureCanWriteAsync(dto.LedgerId.Value, userId);
-                }
-
-                // IgnoreQueryFilters：云端账单可能处于软删除状态（IsDeleted=true），
-                // 若被全局过滤器过滤掉会被误判为“新建”，导致主键冲突
-                var cloud = await _context.Bills
-                    .IgnoreQueryFilters()
-                    .FirstOrDefaultAsync(b => b.Id == dto.Id && b.UserId == userId);
-
-                if (cloud == null)
-                {
-                    // 本地有、云端没有 → 在云端创建（UserId 以服务端为准）
-                    var newCloudBill = dto.ToEntity(userId);
-                    newCloudBill.SyncStatus = SyncStatus.Synced;
-
-                    _context.Bills.Add(newCloudBill);
-                    await _context.SaveChangesAsync();
-                    results.Add(new CloudSyncPushItemResult(dto.Id, "pushed", null));
-                }
-                else if (dto.UpdatedAt >= cloud.UpdatedAt)
-                {
-                    // 本地版本更新或相同 → 用本地数据覆盖云端（后写入优先）
-                    dto.ApplyTo(cloud);
-                    cloud.SyncStatus = SyncStatus.Synced;
-                    await _context.SaveChangesAsync();
-                    results.Add(new CloudSyncPushItemResult(dto.Id, "pushed", null));
-                }
-                else
-                {
-                    // 云端版本更新 → 返回云端权威数据，客户端据此覆盖本地
-                    results.Add(new CloudSyncPushItemResult(dto.Id, "pulled", BillSyncDto.FromEntity(cloud)));
-                }
-
-                syncedCount++;
-            }
-            catch (Exception ex)
-            {
-                // 单条账单失败（如外键/校验错误）只影响该条，不中止整批推送；
-                // 避免一条脏数据导致整批 500、远端库一条都写不进去。
-                failedCount++;
-                results.Add(new CloudSyncPushItemResult(dto.Id, "failed", null, ex.GetUserMessage()));
-
-                // 把本次失败涉及的实体从跟踪器中分离，避免后续保存重试导致连锁失败。
-                // 注意：IApplicationDbContext 不暴露 ChangeTracker，需向下转型到 DbContext。
-                if (_context is DbContext dbContext)
-                {
-                    foreach (var entry in dbContext.ChangeTracker.Entries())
-                    {
-                        if (entry.State == EntityState.Added || entry.State == EntityState.Modified)
-                        {
-                            entry.State = EntityState.Detached;
-                        }
-                    }
-                }
-            }
-        }
-
-        return Ok(new SyncPushResponse
-        {
-            Results = results,
-            SyncedCount = syncedCount,
-            FailedCount = failedCount
-        });
+        var response = await processor.ProcessAsync(userId, request?.Bills ?? new List<BillSyncDto>(), cancellationToken);
+        return Ok(response);
     }
 
     /// <summary>

@@ -142,8 +142,21 @@ public class BillSyncDto
             return;
         }
 
+        context.Categories.Add(ToMissingCategory(userId, allowCreatePreset));
+        await context.SaveChangesAsync();
+    }
+
+    /// <summary>
+    /// 按账单携带的信息构造「目标库里缺失的」分类（尚未加入上下文）。
+    /// 逐条补建（<see cref="EnsureCategoryExistsAsync"/>）与服务端批量推送共用这一份构造规则：
+    /// 默认名称 / 图标，以及 <paramref name="allowCreatePreset"/> 的信任边界都只写在这里。
+    /// </summary>
+    /// <param name="userId">补建的私有分类归属的用户</param>
+    /// <param name="allowCreatePreset">取值规则见 <see cref="EnsureCategoryExistsAsync"/></param>
+    public Category ToMissingCategory(Guid userId, bool allowCreatePreset = false)
+    {
         var createAsPreset = CategoryIsPreset && allowCreatePreset;
-        context.Categories.Add(new Category
+        return new Category
         {
             Id = CategoryId,
             UserId = createAsPreset ? null : userId,
@@ -152,8 +165,7 @@ public class BillSyncDto
             Type = Type,
             IsPreset = createAsPreset,
             SortOrder = 99
-        });
-        await context.SaveChangesAsync();
+        };
     }
 
     /// <summary>
@@ -175,8 +187,17 @@ public class BillSyncDto
             return;
         }
 
+        context.PaymentChannels.Add(ToMissingPaymentChannel(userId, allowCreatePreset));
+        await context.SaveChangesAsync();
+    }
+
+    /// <summary>
+    /// 按账单携带的信息构造「目标库里缺失的」支付渠道（尚未加入上下文），构造规则同 <see cref="ToMissingCategory"/>。
+    /// </summary>
+    public PaymentChannel ToMissingPaymentChannel(Guid userId, bool allowCreatePreset = false)
+    {
         var createAsPreset = PaymentChannelIsPreset && allowCreatePreset;
-        context.PaymentChannels.Add(new PaymentChannel
+        return new PaymentChannel
         {
             Id = PaymentChannelId,
             UserId = createAsPreset ? null : userId,
@@ -184,8 +205,7 @@ public class BillSyncDto
             Icon = string.IsNullOrWhiteSpace(PaymentChannelIcon) ? "mdi-credit-card" : PaymentChannelIcon!,
             IsPreset = createAsPreset,
             SortOrder = 99
-        });
-        await context.SaveChangesAsync();
+        };
     }
 
     /// <summary>
@@ -209,14 +229,23 @@ public class BillSyncDto
             return;
         }
 
-        context.Ledgers.Add(new Ledger
+        context.Ledgers.Add(ToMissingLedger(userId));
+        await context.SaveChangesAsync();
+    }
+
+    /// <summary>
+    /// 按账单携带的信息构造「目标库里缺失的」账本（尚未加入上下文），归属 <paramref name="userId"/>；
+    /// 构造规则同 <see cref="ToMissingCategory"/>。仅在 <see cref="LedgerId"/> 有值时可用。
+    /// </summary>
+    public Ledger ToMissingLedger(Guid userId)
+    {
+        return new Ledger
         {
-            Id = LedgerId.Value,
+            Id = LedgerId!.Value,
             UserId = userId,
             Name = string.IsNullOrWhiteSpace(LedgerName) ? "未命名账本" : LedgerName!,
             Icon = string.IsNullOrWhiteSpace(LedgerIcon) ? "mdi-book" : LedgerIcon!,
             SortOrder = 99
-        });
-        await context.SaveChangesAsync();
+        };
     }
 }

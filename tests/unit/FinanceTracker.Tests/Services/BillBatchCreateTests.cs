@@ -1,4 +1,3 @@
-using System.Data.Common;
 using System.Security.Claims;
 using System.Text.Json;
 using FinanceTracker.Api.Controllers;
@@ -32,7 +31,7 @@ namespace FinanceTracker.Tests.Services;
 public sealed class BillBatchCreateTests : IAsyncLifetime
 {
     /// <summary>被模拟的数据库拒绝入库的金额：金额等于它的账单，保存时一定失败</summary>
-    private const decimal PoisonAmount = 999.99m;
+    private const decimal PoisonAmount = PoisonRowInterceptor.PoisonAmount;
 
     private readonly ITestOutputHelper _output;
     private SqliteTestDatabase _db = null!;
@@ -53,113 +52,8 @@ public sealed class BillBatchCreateTests : IAsyncLifetime
 
     // ───────────────────────── 测试替身与辅助 ─────────────────────────
 
-    /// <summary>数数据库命令：每条命令就是一次与数据库的往返</summary>
-    private sealed class CommandCounter : DbCommandInterceptor
-    {
-        private int _count;
-
-        public int Count => _count;
-
-        public void Reset() => Interlocked.Exchange(ref _count, 0);
-
-        public override InterceptionResult<DbDataReader> ReaderExecuting(
-            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result)
-        {
-            Interlocked.Increment(ref _count);
-            return result;
-        }
-
-        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
-            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
-            CancellationToken cancellationToken = default)
-        {
-            Interlocked.Increment(ref _count);
-            return new ValueTask<InterceptionResult<DbDataReader>>(result);
-        }
-
-        public override InterceptionResult<int> NonQueryExecuting(
-            DbCommand command, CommandEventData eventData, InterceptionResult<int> result)
-        {
-            Interlocked.Increment(ref _count);
-            return result;
-        }
-
-        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
-            DbCommand command, CommandEventData eventData, InterceptionResult<int> result,
-            CancellationToken cancellationToken = default)
-        {
-            Interlocked.Increment(ref _count);
-            return new ValueTask<InterceptionResult<int>>(result);
-        }
-
-        public override InterceptionResult<object> ScalarExecuting(
-            DbCommand command, CommandEventData eventData, InterceptionResult<object> result)
-        {
-            Interlocked.Increment(ref _count);
-            return result;
-        }
-
-        public override ValueTask<InterceptionResult<object>> ScalarExecutingAsync(
-            DbCommand command, CommandEventData eventData, InterceptionResult<object> result,
-            CancellationToken cancellationToken = default)
-        {
-            Interlocked.Increment(ref _count);
-            return new ValueTask<InterceptionResult<object>>(result);
-        }
-    }
-
-    /// <summary>
-    /// 模拟「数据库拒绝某几条账单」（外键 / 约束 / 超长之类）：保存时只要待保存的账单里有金额等于
-    /// <see cref="PoisonAmount"/> 的，就抛 <see cref="DbUpdateException"/>——抛出的位置与真实的数据库失败一样，在保存过程之内
-    /// </summary>
-    private sealed class PoisonRowInterceptor : SaveChangesInterceptor
-    {
-        public const string Message = "模拟：数据库拒绝了这条账单";
-
-        private int _saveAttempts;
-
-        /// <summary>保存被调用的次数（成功的和被拒绝的都算）。真实的云端数据库里每次保存至少是一次往返，所以它就是耗时的量纲</summary>
-        public int SaveAttempts => _saveAttempts;
-
-        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
-            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
-        {
-            Interlocked.Increment(ref _saveAttempts);
-
-            var poisoned = eventData.Context!.ChangeTracker.Entries<Bill>()
-                .Any(entry => entry.State == EntityState.Added && entry.Entity.Amount == PoisonAmount);
-
-            if (poisoned)
-            {
-                throw new DbUpdateException(Message);
-            }
-
-            return new ValueTask<InterceptionResult<int>>(result);
-        }
-    }
-
-    /// <summary>
-    /// 模拟「偶发的整批失败」（死锁 / 连接闪断之类——账单本身没问题）：前 <c>failFirst</c> 次保存无条件失败，之后一切正常。
-    /// 用来确认重试逻辑不会靠「排除法」把没毛病的账单误判成坏账单
-    /// </summary>
-    private sealed class FlakyInterceptor : SaveChangesInterceptor
-    {
-        private readonly int _failFirst;
-        private int _calls;
-
-        public FlakyInterceptor(int failFirst) => _failFirst = failFirst;
-
-        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
-            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
-        {
-            if (Interlocked.Increment(ref _calls) <= _failFirst)
-            {
-                throw new DbUpdateException("模拟：偶发失败");
-            }
-
-            return new ValueTask<InterceptionResult<int>>(result);
-        }
-    }
+    // 数命令的 CommandCounter、模拟数据库拒绝账单的 PoisonRowInterceptor、模拟偶发失败的 FlakyInterceptor
+    // 与云端同步推送的测试共用，见 TestSupport/DbTestDoubles.cs
 
     /// <summary>在测试库的同一条连接上另建一个带拦截器的上下文（看到的是同一份数据）</summary>
     private ApplicationDbContext CreateContext(params IInterceptor[] interceptors) => new(
