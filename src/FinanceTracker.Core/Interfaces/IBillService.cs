@@ -74,6 +74,22 @@ public interface IBillService
     Task<Bill> CreateBillAsync(Bill bill);
 
     /// <summary>
+    /// 批量创建账单（导入用）。入库前的处理与 <see cref="CreateBillAsync"/> 一致
+    /// （生成 Id、标记为待同步、交易时间统一为 UTC、保存前校验引用），区别是不再「每条账单都与数据库往返好几次」：
+    /// 引用（用户 / 分类 / 支付渠道 / 账本）按组合去重后各校验一次，通过校验的账单按批一次提交，也不逐条回读。
+    /// 导入上千条账单时，逐条创建的往返次数与条数成正比，云端数据库有网络延迟时会拖过客户端的请求超时。
+    /// <para>
+    /// 仍是「部分成功」语义：某一批保存失败时对半拆开逐步重试、定位出问题的账单，只让真正被数据库拒绝的账单失败，其余照常入库。
+    /// </para>
+    /// <para>
+    /// 与 <see cref="CreateBillAsync"/> 一样不校验账本的写权限——调用方（控制器 / 界面）负责。
+    /// </para>
+    /// </summary>
+    /// <param name="bills">待创建的账单（Id、同步状态、交易时间由本方法统一处理，会直接修改传入的对象）</param>
+    /// <returns>成功条数，以及失败账单的位置与原因</returns>
+    Task<BillBatchResult> CreateBillsAsync(IReadOnlyList<Bill> bills);
+
+    /// <summary>
     /// 更新账单
     /// </summary>
     /// <param name="bill">账单信息</param>

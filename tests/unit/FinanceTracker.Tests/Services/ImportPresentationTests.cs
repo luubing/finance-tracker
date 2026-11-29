@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using FinanceTracker.Core.Exceptions;
 using FinanceTracker.Web.Models;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace FinanceTracker.Tests.Services;
@@ -389,6 +390,109 @@ public sealed class ImportPresentationTests
         Assert.False(parse.Rejected);
         Assert.Equal("导入失败：无法连接云端，请检查网络后重试", import.Message);
         Assert.False(import.Rejected);
+    }
+
+    // ───────────── 失败日志 ─────────────
+
+    [Fact]
+    public void 失败日志_被云端明确拒绝的记Warning_用户看提示就能自己纠正()
+    {
+        var rejected = new Exception[]
+        {
+            Cloud(HttpStatusCode.BadRequest, """{"message":"请选择要导入到的账本"}"""),
+            Cloud(HttpStatusCode.Forbidden, """{"message":"您没有该账本的编辑权限"}"""),
+            new ForbiddenAccessException("只有账本所有者可以导入"),
+            new UnauthorizedAccessException("登录已过期，请重新登录"),
+        };
+
+        foreach (var exception in rejected)
+        {
+            var failure = ImportPresentation.DescribeFailure("导入", exception);
+
+            Assert.Equal(LogLevel.Warning, ImportPresentation.FailureLogLevel(failure));
+        }
+    }
+
+    [Fact]
+    public void 失败日志_连不上_超时_5xx_没想到的异常都记Error_否则错误日志页永远查不到()
+    {
+        // 用户界面只有一句笼统的「无法连接云端 / 云端服务暂时不可用」，真实原因只在异常里；App 的 Serilog 只落 Error 级
+        var unexplained = new Exception[]
+        {
+            new HttpRequestException("The network connection was lost."),
+            new TaskCanceledException(
+                "The request was canceled due to the configured HttpClient.Timeout of 100 seconds elapsing.",
+                new TimeoutException("The operation was canceled.")),
+            new TimeoutException("timeout"),
+            Cloud(HttpStatusCode.InternalServerError, """{"message":"System.NullReferenceException at Foo.Bar()"}"""),
+            Cloud(HttpStatusCode.BadGateway, "<html>502</html>"),
+            new System.Text.Json.JsonException("bad json"),
+        };
+
+        foreach (var exception in unexplained)
+        {
+            var failure = ImportPresentation.DescribeFailure("导入", exception);
+
+            Assert.Equal(LogLevel.Error, ImportPresentation.FailureLogLevel(failure));
+        }
+    }
+
+    [Fact]
+    public void 异常链摘要_逐层写类型短名与消息_用箭头连起来()
+    {
+        // 导入耗时超过 HttpClient 的 100 秒：外层是 TaskCanceledException，内层是 TimeoutException——一眼能看出是超时而不是连不上
+        var timeout = new TaskCanceledException(
+            "The request was canceled due to the configured HttpClient.Timeout of 100 seconds elapsing.",
+            new TimeoutException("The operation was canceled."));
+
+        Assert.Equal(
+            "TaskCanceledException：The request was canceled due to the configured HttpClient.Timeout of 100 seconds elapsing. ← TimeoutException：The operation was canceled.",
+            ImportPresentation.DescribeExceptionChain(timeout));
+        Assert.Equal(
+            "HttpRequestException：The network connection was lost.",
+            ImportPresentation.DescribeExceptionChain(new HttpRequestException("The network connection was lost.")));
+    }
+
+    [Fact]
+    public void 异常链摘要_只取消息第一行且不含换行和控制字符()
+    {
+        // 非 2xx 的响应体可能是多行的整页 HTML；日志行不能被响应体里的换行伪造
+        var summary = ImportPresentation.DescribeExceptionChain(Cloud(HttpStatusCode.BadGateway, "<html>\r\n<body>502 Bad Gateway</body>\r\n</html>"));
+
+        Assert.Equal("Exception：请求失败: BadGateway - <html>", summary);
+        Assert.DoesNotContain('\n', summary);
+        Assert.DoesNotContain('\r', summary);
+
+        Assert.Equal("Exception：ab", ImportPresentation.DescribeExceptionChain(new Exception("a\tb")));
+    }
+
+    [Fact]
+    public void 异常链摘要_过长的消息截断_层数有上限()
+    {
+        var longMessage = new Exception(new string('x', 500));
+
+        Assert.Equal(
+            "Exception：" + new string('x', ImportPresentation.LogCauseMessageMaxLength) + "…",
+            ImportPresentation.DescribeExceptionChain(longMessage));
+
+        var deep = new Exception("1", new Exception("2", new Exception("3", new Exception("4", new Exception("5")))));
+
+        Assert.Equal(4, ImportPresentation.LogCauseMaxDepth);
+        Assert.Equal("Exception：1 ← Exception：2 ← Exception：3 ← Exception：4", ImportPresentation.DescribeExceptionChain(deep));
+    }
+
+    [Fact]
+    public void 异常链摘要_消息是空的只写类型()
+    {
+        Assert.Equal("Exception", ImportPresentation.DescribeExceptionChain(new Exception(string.Empty)));
+        Assert.Equal("TimeoutException", ImportPresentation.DescribeExceptionChain(new TimeoutException("  \r\n ")));
+    }
+
+    [Fact]
+    public void 失败日志的规模说明_解析只有CSV字符数_导入还有账单条数()
+    {
+        Assert.Equal("CSV 1200 字符", ImportPresentation.FailureLogScale(1200, null));
+        Assert.Equal("2345 条账单，CSV 412345 字符", ImportPresentation.FailureLogScale(412345, 2345));
     }
 
     // ───────────── 结果 ─────────────

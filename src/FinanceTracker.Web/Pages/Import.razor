@@ -22,6 +22,8 @@
     账单时间在库里一律是 UTC，界面不换算（ADR 0005）；导入前先把账本同步一次（失败不拦截）；只列自己的账本。
     换来源时，已读入的文件保留（选错来源不必重新选文件），但原来的预览作废——回到「已选文件」，再点「解析预览」按新来源解析。
     导入失败时预览与账本选择都保留，改了直接再试。
+    解析 / 导入失败（连不上、请求超时、5xx 等没被云端明确拒绝的）以 Error 级记进错误日志（App 的 Serilog 只落 Error 级）：界面只有一句笼统的「无法连接云端」，
+    日志消息的第一行带耗时、规模与异常链摘要，据此区分真的连不上（几秒内失败）还是导入耗时超过 HttpClient 的 100 秒超时（见 LogRequestFailure）。
     观察属性（E2E）：import-page、import-content（data-stage = idle｜reading｜ready｜parsing｜failed｜preview｜importing｜done，data-source = wechat｜alipay）、
       import-source（分段，segment 的 data-value）、import-guide-toggle（aria-expanded）/ import-guide / import-guide-path、
       import-file-row（data-has-file、data-file-name）/ import-file（文件输入）、import-parsing（读取中 / 解析中，data-phase = reading｜parsing）、import-error（role=alert）/ import-error-text / import-retry、
@@ -557,6 +559,10 @@
         _importError = null;
         StateHasChanged();
 
+        // 失败日志要用的规模与耗时（见 LogRequestFailure）：计时只算这一次请求
+        var csvChars = _csv.Length;
+        var requestTimer = System.Diagnostics.Stopwatch.StartNew();
+
         try
         {
             var result = await HttpService.PostAsync<ImportPreviewResult>(ImportPresentation.PreviewEndpoint(_source), new { CsvContent = _csv });
@@ -583,10 +589,11 @@
         }
         catch (Exception ex)
         {
-            Logger.LogWarning(ex, "解析{Source}账单失败", ImportPresentation.SourceName(_source));
+            var failure = ImportPresentation.DescribeFailure("解析", ex);
+            LogRequestFailure("解析", _source, ex, failure, requestTimer.Elapsed, csvChars, billCount: null);
             if (!_disposed)
             {
-                Fail(ImportPresentation.DescribeFailure("解析", ex).Message);
+                Fail(failure.Message);
             }
         }
     }
@@ -595,6 +602,31 @@
     {
         _error = message;
         _stage = ImportStage.Failed;
+    }
+
+    /// <summary>
+    /// 解析 / 导入失败记进日志。用户界面只有「无法连接云端」这类笼统的一句，真实原因（真的连不上、请求超时、被系统拦截……）只在异常里，
+    /// 所以消息的第一行（错误日志的列表行只显示这一行）带上耗时、规模与异常链摘要：耗时接近 HttpClient 的默认超时（100 秒）就是超时，
+    /// 几秒内就失败才是真的连不上。级别见 <see cref="ImportPresentation.FailureLogLevel"/>：没被云端明确拒绝的记 Error（App 只落 Error 级）。
+    /// </summary>
+    /// <param name="action">操作名：「解析」或「导入」</param>
+    /// <param name="source">来源平台</param>
+    /// <param name="exception">捕获到的异常（整条异常随日志一起写入，详情里能看到完整内层异常与堆栈）</param>
+    /// <param name="failure">给用户的失败说明（决定日志级别）</param>
+    /// <param name="elapsed">这一次请求从发出到失败用了多久（没发出请求就失败是 0）</param>
+    /// <param name="csvChars">CSV 内容的字符数</param>
+    /// <param name="billCount">预览出的账单条数（解析时还不知道，传 null）</param>
+    private void LogRequestFailure(string action, ImportSource source, Exception exception, ImportFailure failure, TimeSpan elapsed, int csvChars, int? billCount)
+    {
+        Logger.Log(
+            ImportPresentation.FailureLogLevel(failure),
+            exception,
+            "{Action}{Source}账单失败（耗时 {ElapsedSeconds} 秒，{Scale}）：{Cause}",
+            action,
+            ImportPresentation.SourceName(source),
+            Math.Round(elapsed.TotalSeconds, 1),
+            ImportPresentation.FailureLogScale(csvChars, billCount),
+            ImportPresentation.DescribeExceptionChain(exception));
     }
 
     // ------------------------------------------------------------------ 导入
@@ -644,6 +676,13 @@
         }
 
         var source = _source;
+
+        // 失败日志要用的规模与耗时（见 LogRequestFailure）：规模在请求开始前取好；计时只算导入请求本身——
+        // HttpClient 的 100 秒超时是对它起算的，前面的账本同步另有各自的请求
+        var csvChars = _csv.Length;
+        var billCount = _preview.Bills.Count;
+        var requestTimer = new System.Diagnostics.Stopwatch();
+
         _stage = ImportStage.Importing;
         _importError = null;
         StateHasChanged();
@@ -662,6 +701,7 @@
                 UtcOffsetMinutes = AppTimeZone.GetUtcOffsetMinutes(),
                 LedgerId = ledgerId,
             };
+            requestTimer.Start();
             var result = await HttpService.PostAsync<ImportBillsResult>(ImportPresentation.ImportEndpoint(source), request);
             if (_disposed)
             {
@@ -692,10 +732,11 @@
         }
         catch (Exception ex)
         {
-            Logger.LogWarning(ex, "导入{Source}账单失败", ImportPresentation.SourceName(source));
+            var failure = ImportPresentation.DescribeFailure("导入", ex);
+            LogRequestFailure("导入", source, ex, failure, requestTimer.Elapsed, csvChars, billCount);
             if (!_disposed)
             {
-                await FailImportAsync(ImportPresentation.DescribeFailure("导入", ex));
+                await FailImportAsync(failure);
             }
         }
     }
