@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using FinanceTracker.Core.Entities;
 using FinanceTracker.Core.Enums;
 using FinanceTracker.Core.Exceptions;
@@ -14,6 +15,12 @@ namespace FinanceTracker.Core.Services;
 /// </summary>
 public class BillService : IBillService
 {
+    /// <summary>
+    /// 批量创建（<see cref="CreateBillsAsync"/>）每批提交的账单条数：太小则往返多，
+    /// 太大则一个事务里的语句多、一批失败后退回逐条保存的代价也大
+    /// </summary>
+    public const int BatchSize = 200;
+
     private readonly IApplicationDbContext _context;
     private readonly ILogger<BillService> _logger;
 
@@ -205,13 +212,7 @@ public class BillService : IBillService
             // 先校验外键引用，避免把「FOREIGN KEY constraint failed」这类用户看不懂的数据库错误抛到界面
             await EnsureReferencesExistAsync(bill);
 
-            bill.Id = Guid.NewGuid();
-            bill.SyncStatus = SyncStatus.Pending;
-            // 数据来源（Source）由调用方决定（手动录入/导入/短信识别/通知栏/语音识别），
-            // 不在此处强制覆盖，否则语音等非手动来源的账单会被错误标记为手动录入
-
-            // 入库统一为 UTC：调用方传入的 Local/Unspecified 都视为应用时区的墙上时间（见 AppTimeZone）
-            bill.TransactionTime = AppTimeZone.ToUtc(bill.TransactionTime);
+            PrepareForInsert(bill);
 
             _context.Bills.Add(bill);
             await _context.SaveChangesAsync();
@@ -225,6 +226,55 @@ public class BillService : IBillService
                 bill.UserId, bill.Amount, bill.CategoryId);
             throw;
         }
+    }
+
+    public async Task<BillBatchResult> CreateBillsAsync(IReadOnlyList<Bill> bills)
+    {
+        ArgumentNullException.ThrowIfNull(bills);
+
+        var stopwatch = Stopwatch.StartNew();
+        var failures = new List<BillBatchFailure>();
+        var pending = new List<(int Index, Bill Bill)>(bills.Count);
+
+        // 引用校验：同一个组合只查一次（导入时整批账单的用户和账本相同，分类 / 渠道也只有寥寥几种）。
+        // 没过的话这一组的账单都带同一个原因——与逐条创建时每条各自抛出的提示一致
+        var referenceErrors = new Dictionary<ReferenceKey, Exception?>();
+        for (var index = 0; index < bills.Count; index++)
+        {
+            var bill = bills[index];
+            var key = new ReferenceKey(bill.UserId, bill.CategoryId, bill.PaymentChannelId, bill.LedgerId);
+            if (!referenceErrors.TryGetValue(key, out var referenceError))
+            {
+                referenceError = await TryEnsureReferencesExistAsync(bill);
+                referenceErrors[key] = referenceError;
+            }
+
+            if (referenceError is not null)
+            {
+                failures.Add(new BillBatchFailure(index, referenceError));
+                continue;
+            }
+
+            PrepareForInsert(bill);
+            pending.Add((index, bill));
+        }
+
+        var chunkCount = 0;
+        for (var offset = 0; offset < pending.Count; offset += BatchSize)
+        {
+            await SaveChunkAsync(pending.GetRange(offset, Math.Min(BatchSize, pending.Count - offset)), failures);
+            chunkCount++;
+        }
+
+        failures.Sort((left, right) => left.Index.CompareTo(right.Index));
+        var successCount = bills.Count - failures.Count;
+
+        // 记下服务端实际用了多久：导入慢不慢，看这一行就知道，不用再从客户端的超时去反推
+        _logger.LogInformation(
+            "批量创建账单：共 {Total} 条，成功 {Succeeded} 条，失败 {Failed} 条，分 {Chunks} 批提交，耗时 {ElapsedMs} 毫秒",
+            bills.Count, successCount, failures.Count, chunkCount, stopwatch.ElapsedMilliseconds);
+
+        return new BillBatchResult(successCount, failures);
     }
 
     public async Task<Bill> UpdateBillAsync(Bill bill)
@@ -439,6 +489,104 @@ public class BillService : IBillService
         if (!await _context.Ledgers.IgnoreQueryFilters().AnyAsync(l => l.Id == bill.LedgerId.Value))
         {
             throw new ArgumentException("账本不存在或尚未同步，请重新选择账本");
+        }
+    }
+
+    /// <summary>
+    /// 入库前的统一处理（单条与批量创建共用）：生成 Id、标记为待同步、交易时间统一为 UTC。
+    /// 数据来源（Source）由调用方决定（手动录入/导入/短信识别/通知栏/语音识别），
+    /// 不在此处强制覆盖，否则语音等非手动来源的账单会被错误标记为手动录入。
+    /// </summary>
+    private static void PrepareForInsert(Bill bill)
+    {
+        bill.Id = Guid.NewGuid();
+        bill.SyncStatus = SyncStatus.Pending;
+
+        // 入库统一为 UTC：调用方传入的 Local/Unspecified 都视为应用时区的墙上时间（见 AppTimeZone）
+        bill.TransactionTime = AppTimeZone.ToUtc(bill.TransactionTime);
+    }
+
+    /// <summary>
+    /// 批量创建里「引用校验」的去重键：这四个引用都相同的账单，校验结果一定相同
+    /// </summary>
+    private readonly record struct ReferenceKey(Guid UserId, Guid CategoryId, Guid PaymentChannelId, Guid? LedgerId);
+
+    /// <summary>
+    /// 校验引用；没过时返回原因（不抛出）并记一条日志——一整组账单共用这一次校验，不必每条账单各记一次
+    /// </summary>
+    private async Task<Exception?> TryEnsureReferencesExistAsync(Bill bill)
+    {
+        try
+        {
+            await EnsureReferencesExistAsync(bill);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "批量创建账单的引用校验失败，用户: {UserId}, 分类: {CategoryId}",
+                bill.UserId, bill.CategoryId);
+            return ex;
+        }
+    }
+
+    /// <summary>
+    /// 提交一批账单（一次 SaveChanges，一个事务）。整批保存失败时退回逐条保存，
+    /// 只让真正被数据库拒绝的账单失败，其余照常入库——与逐条创建的「部分成功」语义一致。
+    /// </summary>
+    private async Task SaveChunkAsync(List<(int Index, Bill Bill)> chunk, List<BillBatchFailure> failures)
+    {
+        try
+        {
+            _context.Bills.AddRange(chunk.Select(item => item.Bill));
+            await _context.SaveChangesAsync();
+            Detach(chunk.Select(item => item.Bill));
+            return;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "整批保存 {Count} 条账单失败，退回逐条保存以找出出问题的账单", chunk.Count);
+        }
+
+        // ApplicationDbContext 在 DbUpdateException 时已经丢弃了待提交的实体；这里再摘一次，是为了别的异常也不留残留——
+        // 失败的实体留在 Added 状态，会连累下面逐条保存的每一次提交
+        Detach(chunk.Select(item => item.Bill));
+
+        foreach (var (index, bill) in chunk)
+        {
+            try
+            {
+                _context.Bills.Add(bill);
+                await _context.SaveChangesAsync();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "创建账单失败，用户: {UserId}, 金额: {Amount}, 分类: {CategoryId}",
+                    bill.UserId, bill.Amount, bill.CategoryId);
+                failures.Add(new BillBatchFailure(index, ex));
+            }
+            finally
+            {
+                Detach([bill]);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 把账单从变更跟踪器里摘掉：保存成功后不必再跟踪（导入上千条时不让跟踪器越长越大——
+    /// 每次保存都要遍历全部被跟踪的实体盖时间戳）；保存失败后也要摘掉，免得残留的实体连累之后的保存。
+    /// IApplicationDbContext 不暴露 ChangeTracker，与 SyncController 一样向下转型到 DbContext；
+    /// 只摘传入的这几条，不动调用方别的实体。
+    /// </summary>
+    private void Detach(IEnumerable<Bill> bills)
+    {
+        if (_context is not DbContext dbContext)
+        {
+            return;
+        }
+
+        foreach (var bill in bills)
+        {
+            dbContext.Entry(bill).State = EntityState.Detached;
         }
     }
 

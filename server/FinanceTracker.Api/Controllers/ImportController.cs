@@ -171,57 +171,83 @@ public class ImportController : BaseApiController
         var categories = await _categoryService.GetCategoriesAsync(userId);
         var channels = await _paymentChannelService.GetPaymentChannelsAsync(userId);
 
-        var successCount = 0;
-        var failCount = 0;
-        var errors = new List<string>();
+        // 失败的行（Row 从 0 起，与 importedBills 对齐）。两个阶段的失败都记在这里，最后按行号排序，只回前 10 条
+        var failures = new List<(int Row, string Message)>();
 
+        // 第一阶段：逐行把导入行转成账单（匹配分类 / 渠道、换算时间——都是内存里的计算）。这一步失败只影响该行
+        var bills = new List<Bill>(importedBills.Count);
+        var rows = new List<int>(importedBills.Count); // bills[k] 来自 importedBills 的第 rows[k] 行
         for (var i = 0; i < importedBills.Count; i++)
         {
-            var importedBill = importedBills[i];
             try
             {
-                // 匹配分类
-                var category = MatchCategory(importedBill, categories, importedBill.IsIncome ? BillType.Income : BillType.Expense);
-
-                // 匹配支付渠道
-                var channel = MatchChannel(importedBill, channels, defaultChannel);
-
-                var bill = new Bill
-                {
-                    UserId = userId,
-                    Amount = importedBill.Amount,
-                    Type = importedBill.IsIncome ? BillType.Income : BillType.Expense,
-                    CategoryId = category?.Id ?? categories
-                        .First(c => c.Name == (importedBill.IsIncome ? "其他收入" : "其他支出")).Id,
-                    PaymentChannelId = channel?.Id ?? channels.First(c => c.Name == defaultChannel).Id,
-                    LedgerId = ledgerId,
-                    // CSV 里的交易时间是不带时区的用户本地时间：客户端上报了偏移就按该偏移换算为 UTC；
-                    // 没上报（旧版客户端）则交给 BillService 按服务器应用时区解释
-                    TransactionTime = utcOffsetMinutes.HasValue
-                        ? AppTimeZone.ToUtc(importedBill.TransactionTime, TimeSpan.FromMinutes(utcOffsetMinutes.Value))
-                        : importedBill.TransactionTime,
-                    Note = importedBill.Description,
-                    Source = BillSource.Import,
-                    SyncStatus = SyncStatus.Pending
-                };
-
-                await _billService.CreateBillAsync(bill);
-                successCount++;
+                bills.Add(BuildBill(importedBills[i], userId, categories, channels, defaultChannel, utcOffsetMinutes, ledgerId));
+                rows.Add(i);
             }
             catch (Exception ex)
             {
-                failCount++;
-                errors.Add($"第 {i + 1} 条: {ex.GetUserMessage()}");
+                failures.Add((i, ex.GetUserMessage()));
             }
+        }
+
+        // 第二阶段：整批入库。不能再逐条调用 CreateBillAsync——每条账单要与数据库往返 6 次以上，
+        // 云端数据库有网络延迟时，上千条账单会拖过客户端 100 秒的请求超时（实测 1403 条超时）。
+        // 批量创建仍是「部分成功」：某一条被数据库拒绝，只有它失败
+        var batch = await _billService.CreateBillsAsync(bills);
+        foreach (var failure in batch.Failures)
+        {
+            failures.Add((rows[failure.Index], failure.Error.GetUserMessage()));
         }
 
         return Ok(new
         {
             totalCount = importedBills.Count,
-            successCount,
-            failCount,
-            errors = errors.Take(10).ToList() // 只返回前10个错误
+            successCount = batch.SuccessCount,
+            failCount = failures.Count,
+            errors = failures
+                .OrderBy(failure => failure.Row)
+                .Take(10) // 只返回前10个错误
+                .Select(failure => $"第 {failure.Row + 1} 条: {failure.Message}")
+                .ToList()
         });
+    }
+
+    /// <summary>
+    /// 把一行导入数据转成待入库的账单（匹配分类与支付渠道、换算交易时间）。匹配不到、预设缺失等问题以异常抛出，由调用方记为该行失败
+    /// </summary>
+    private Bill BuildBill(
+        ImportedBill importedBill,
+        Guid userId,
+        List<Category> categories,
+        List<PaymentChannel> channels,
+        string defaultChannel,
+        int? utcOffsetMinutes,
+        Guid ledgerId)
+    {
+        // 匹配分类
+        var category = MatchCategory(importedBill, categories, importedBill.IsIncome ? BillType.Income : BillType.Expense);
+
+        // 匹配支付渠道
+        var channel = MatchChannel(importedBill, channels, defaultChannel);
+
+        return new Bill
+        {
+            UserId = userId,
+            Amount = importedBill.Amount,
+            Type = importedBill.IsIncome ? BillType.Income : BillType.Expense,
+            CategoryId = category?.Id ?? categories
+                .First(c => c.Name == (importedBill.IsIncome ? "其他收入" : "其他支出")).Id,
+            PaymentChannelId = channel?.Id ?? channels.First(c => c.Name == defaultChannel).Id,
+            LedgerId = ledgerId,
+            // CSV 里的交易时间是不带时区的用户本地时间：客户端上报了偏移就按该偏移换算为 UTC；
+            // 没上报（旧版客户端）则交给 BillService 按服务器应用时区解释
+            TransactionTime = utcOffsetMinutes.HasValue
+                ? AppTimeZone.ToUtc(importedBill.TransactionTime, TimeSpan.FromMinutes(utcOffsetMinutes.Value))
+                : importedBill.TransactionTime,
+            Note = importedBill.Description,
+            Source = BillSource.Import,
+            SyncStatus = SyncStatus.Pending
+        };
     }
 
     private Category? MatchCategory(ImportedBill importedBill, List<Category> categories, BillType type)
