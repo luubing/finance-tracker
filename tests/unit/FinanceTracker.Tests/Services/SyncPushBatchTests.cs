@@ -11,6 +11,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Xunit;
 using Xunit.Abstractions;
@@ -1081,6 +1082,88 @@ public sealed class SyncPushBatchTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task 坏账单很多_逐条详细记前几条_其余汇总成一条警告_响应里每条仍带着原因()
+    {
+        // 整批都有毛病的系统性问题（比如每条备注都超长）不能让日志自己刷屏
+        var dtos = NewDtos(12);
+        foreach (var dto in dtos)
+        {
+            dto.Amount = PoisonAmount;
+        }
+
+        var logger = new ListLogger<SyncController>();
+        await using var context = CreateContext(new PoisonRowInterceptor());
+        var response = ResponseOf(await CreateController(context, logger: logger).Push(new SyncPushRequest { Bills = dtos }));
+
+        // 对手机的回执不受日志额度影响：12 条各自带着失败原因
+        Assert.Equal(12, response.FailedCount);
+        Assert.All(response.Results, item =>
+        {
+            Assert.Equal("failed", item.Action);
+            Assert.Equal(PoisonRowInterceptor.Message, item.Error);
+        });
+
+        // 日志：只详细记前 MaxDetailedFailureLogs 条（带账单 Id 与异常），其余计数，汇总成一条警告
+        var errors = logger.Entries.Where(entry => entry.Level == LogLevel.Error).ToList();
+        Assert.Equal(BillPushProcessor.MaxDetailedFailureLogs, errors.Count);
+        Assert.Equal(errors.Count, errors.Select(entry => entry.Properties).Distinct().Count());
+
+        var suppressed = Assert.Single(logger.Entries, entry => entry.Message.Contains("条失败没有逐条记录"));
+        Assert.Equal(LogLevel.Warning, suppressed.Level);
+        Assert.Contains($"另有 {12 - BillPushProcessor.MaxDetailedFailureLogs} 条失败没有逐条记录", suppressed.Message);
+        Assert.Contains($"最多逐条记 {BillPushProcessor.MaxDetailedFailureLogs} 条", suppressed.Message);
+
+        // 整批保存失败的那条警告不占额度、也不重复
+        Assert.Single(logger.Entries, entry => entry.Message.Contains("整批保存 12 条账单失败"));
+    }
+
+    [Fact]
+    public async Task 补建不了的引用很多_同样受日志额度限制()
+    {
+        var limit = BillPushProcessor.MaxDetailedFailureLogs;
+        var dtos = NewDtos(limit + 3);
+        foreach (var dto in dtos)
+        {
+            dto.CategoryId = Guid.NewGuid();
+            dto.CategoryName = PoisonReferenceInterceptor.PoisonName;
+        }
+
+        var logger = new ListLogger<SyncController>();
+        await using var context = CreateContext(new PoisonReferenceInterceptor());
+        var response = ResponseOf(await CreateController(context, logger: logger).Push(new SyncPushRequest { Bills = dtos }));
+
+        Assert.Equal(dtos.Count, response.FailedCount);
+        Assert.All(response.Results, item => Assert.Equal(PoisonReferenceInterceptor.Message, item.Error));
+
+        Assert.Equal(limit, logger.Entries.Count(entry => entry.Message.Contains("补建 Category")));
+        var suppressed = Assert.Single(logger.Entries, entry => entry.Message.Contains("条失败没有逐条记录"));
+        Assert.Contains("另有 3 条失败没有逐条记录", suppressed.Message);
+    }
+
+    [Fact]
+    public void 仓库appsettings_json关闭EF的Database_Command日志_保留带异常的Update日志()
+    {
+        // 失败的保存里 EF 会把整批 INSERT 的完整 SQL（上百条语句、几百行）打进 Database.Command 日志，二分定位一个坏账单要失败
+        // 约 9 次保存——线上实测会撞上 journald 的 1000 行 / 30 秒限流，把后面的日志（包括应用自己记的）全吞掉。
+        // 绑定到仓库里真实的 appsettings.json 与真实的日志管线：有人删了这个配置，或者把类别名写错，这里会失败
+        var configuration = new ConfigurationBuilder()
+            .AddJsonFile(RepoRoot.Combine("server/FinanceTracker.Api/appsettings.json"), optional: false)
+            .Build();
+        var provider = new CategoryRecordingProvider();
+        using var factory = LoggerFactory.Create(builder => builder
+            .AddConfiguration(configuration.GetSection("Logging"))
+            .AddProvider(provider));
+
+        factory.CreateLogger("Microsoft.EntityFrameworkCore.Database.Command").LogError("Failed executing DbCommand");
+        factory.CreateLogger("Microsoft.EntityFrameworkCore.Update").LogError("An exception occurred in the database while saving changes");
+        factory.CreateLogger("FinanceTracker.Api.Services.BillPushProcessor").LogError("账单保存失败");
+
+        Assert.DoesNotContain("Microsoft.EntityFrameworkCore.Database.Command", provider.Categories);
+        Assert.Contains("Microsoft.EntityFrameworkCore.Update", provider.Categories);
+        Assert.Contains("FinanceTracker.Api.Services.BillPushProcessor", provider.Categories);
+    }
+
+    [Fact]
     public async Task 推送空列表_什么都不记()
     {
         var logger = new ListLogger<SyncController>();
@@ -1143,5 +1226,27 @@ public sealed class SyncPushBatchTests : IAsyncLifetime
 
         Assert.Equal(1, interceptor.SaveAttempts);
         Assert.Equal(0, await CountBillsAsync());
+    }
+
+    /// <summary>记下真正被放行（过了日志级别 / 类别过滤）的日志的类别</summary>
+    private sealed class CategoryRecordingProvider : ILoggerProvider
+    {
+        public List<string> Categories { get; } = new();
+
+        public ILogger CreateLogger(string categoryName) => new RecordingLogger(categoryName, Categories);
+
+        public void Dispose()
+        {
+        }
+
+        private sealed class RecordingLogger(string category, List<string> sink) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => logLevel != LogLevel.None;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+                sink.Add(category);
+        }
     }
 }

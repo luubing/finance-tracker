@@ -33,6 +33,12 @@ namespace FinanceTracker.Api.Services;
 /// 不变的规则：归属以 JWT 里的用户为准（<see cref="BillSyncDto.ToEntity"/> 不信任 DTO 的 UserId）；缺失的分类 / 支付渠道只补建为推送者的私有数据、
 /// 不信任 DTO 的「我是预设」标记（<c>allowCreatePreset=false</c>，见 ADR 0006）；云端账单可能处于软删除状态，查旧版本要 IgnoreQueryFilters；
 /// 单条账单失败只影响那一条。保存沿用 <c>ApplicationDbContext.SaveChangesAsync</c>——服务端写库照常盖 UpdatedAt（这里不在同步时间戳作用域内）。
+///
+/// 日志：EF 对每次失败的保存各记一条 Error，其中 <c>Microsoft.EntityFrameworkCore.Database.Command</c> 那条带着整批 INSERT 的完整 SQL
+/// （200 条语句 400 多行），而二分定位一个坏账单要失败约 9 次保存——线上实测前 4 次失败的保存就打了 982 行，撞上 journald 的
+/// 1000 行 / 30 秒默认限流，后面的日志（包括这里自己记的）全被吞掉。所以 <c>appsettings.json</c> 里把这个类别关了
+/// （带异常的 <c>Microsoft.EntityFrameworkCore.Update</c> 保留，其它推送接口失败时没有自己的日志，它是唯一的服务端痕迹）；
+/// 失败的原因由这里负责：每次推送最多逐条详细记 <see cref="MaxDetailedFailureLogs"/> 条，其余汇总成一条警告，每条失败的原因仍完整地随响应回给手机。
 /// </summary>
 public sealed class BillPushProcessor
 {
@@ -41,6 +47,13 @@ public sealed class BillPushProcessor
     /// 又不至于让一批失败后二分定位的层数太多（⌈log₂200⌉ = 8）。
     /// </summary>
     public const int BatchSize = 200;
+
+    /// <summary>
+    /// 每次推送最多逐条详细记几条失败（账单保存失败、引用补建失败）。
+    /// 整批都有毛病的系统性问题（比如每条备注都超长）不能让日志自己刷屏，超出的只计数、汇总成一条警告；
+    /// 每条失败的原因仍然完整地随响应回给手机。「引用 / 写权限校验被拒」的警告按原因分组，种类数也不超过这个上限（不占上面的额度）。
+    /// </summary>
+    public const int MaxDetailedFailureLogs = 5;
 
     private const string Pushed = "pushed";
     private const string Pulled = "pulled";
@@ -76,7 +89,7 @@ public sealed class BillPushProcessor
         var state = new PushState(userId, dtos);
 
         // 1. 引用与写权限：按不同的账本 / 分类 / 渠道去重，各校验一次
-        var references = await ValidateReferencesAsync(userId, dtos, cancellationToken);
+        var references = await ValidateReferencesAsync(userId, dtos, state, cancellationToken);
         var rejections = new List<Exception>();
         for (var index = 0; index < dtos.Count; index++)
         {
@@ -88,8 +101,9 @@ public sealed class BillPushProcessor
             }
         }
 
-        // 同一个原因（同一个账本没有写权限、同一个分类补建失败……）只记一条日志，不按账单条数刷屏
-        foreach (var group in rejections.GroupBy(rejection => rejection))
+        // 同一个原因（同一个账本没有写权限、同一个分类补建失败……）只记一条日志，不按账单条数刷屏；原因的种类也设上限
+        // （这里不占逐条失败的额度：汇总警告数的是「没逐条记录的失败」，不是被挡下的日志条数）
+        foreach (var group in rejections.GroupBy(rejection => rejection).Take(MaxDetailedFailureLogs))
         {
             _logger.LogWarning(group.Key, "云端同步推送：{Count} 条账单因引用或写权限校验未通过而被拒绝，用户: {UserId}", group.Count(), userId);
         }
@@ -108,6 +122,13 @@ public sealed class BillPushProcessor
             .Select(result => result ?? throw new InvalidOperationException("推送结果缺失：有账单既没有成功也没有失败"))
             .ToList();
         var failed = results.Count(result => result.Action == Failed);
+
+        if (state.LogBudget.Suppressed > 0)
+        {
+            _logger.LogWarning(
+                "云端同步推送：另有 {Count} 条失败没有逐条记录（每次推送最多逐条记 {Limit} 条），用户: {UserId}",
+                state.LogBudget.Suppressed, MaxDetailedFailureLogs, userId);
+        }
 
         _logger.LogInformation(
             "云端同步推送：共 {Total} 条，新建 {Created} 条，覆盖 {Overwritten} 条，采用云端版本 {Pulled} 条，失败 {Failed} 条，分 {Chunks} 批提交，耗时 {ElapsedMs} 毫秒",
@@ -129,7 +150,7 @@ public sealed class BillPushProcessor
     /// 导致该账本的账单永远无法推送；补建只会以推送者身份创建全新账本（已存在的不会被创建），不存在越权风险。
     /// </summary>
     private async Task<ReferenceFailures> ValidateReferencesAsync(
-        Guid userId, IReadOnlyList<BillSyncDto> dtos, CancellationToken cancellationToken)
+        Guid userId, IReadOnlyList<BillSyncDto> dtos, PushState state, CancellationToken cancellationToken)
     {
         var failures = new ReferenceFailures();
 
@@ -147,7 +168,7 @@ public sealed class BillPushProcessor
                 .ToListAsync(cancellationToken)).ToHashSet();
             var missing = ledgers.Where(pair => !existing.Contains(pair.Key))
                 .Select(pair => pair.Value.ToMissingLedger(userId)).ToList();
-            await SaveNewEntitiesAsync(missing, ledger => _context.Ledgers.Add(ledger), ledger => ledger.Id, failures.Ledgers, cancellationToken);
+            await SaveNewEntitiesAsync(missing, ledger => _context.Ledgers.Add(ledger), ledger => ledger.Id, failures.Ledgers, state, cancellationToken);
         }
 
         // 服务端处理客户端推送时不信任 DTO 的「我是预设」标记：缺失的分类 / 支付渠道一律补建为推送者的私有数据（allowCreatePreset: false）
@@ -158,7 +179,7 @@ public sealed class BillPushProcessor
                 .ToListAsync(cancellationToken)).ToHashSet();
             var missing = categories.Where(pair => !existing.Contains(pair.Key))
                 .Select(pair => pair.Value.ToMissingCategory(userId, allowCreatePreset: false)).ToList();
-            await SaveNewEntitiesAsync(missing, category => _context.Categories.Add(category), category => category.Id, failures.Categories, cancellationToken);
+            await SaveNewEntitiesAsync(missing, category => _context.Categories.Add(category), category => category.Id, failures.Categories, state, cancellationToken);
         }
 
         {
@@ -168,7 +189,7 @@ public sealed class BillPushProcessor
                 .ToListAsync(cancellationToken)).ToHashSet();
             var missing = channels.Where(pair => !existing.Contains(pair.Key))
                 .Select(pair => pair.Value.ToMissingPaymentChannel(userId, allowCreatePreset: false)).ToList();
-            await SaveNewEntitiesAsync(missing, channel => _context.PaymentChannels.Add(channel), channel => channel.Id, failures.Channels, cancellationToken);
+            await SaveNewEntitiesAsync(missing, channel => _context.PaymentChannels.Add(channel), channel => channel.Id, failures.Channels, state, cancellationToken);
         }
 
         // 共享账本写权限：Viewer / 非成员不能把账单归属到共享账本；账本不存在（含已软删除）也在这里被拦下
@@ -198,17 +219,17 @@ public sealed class BillPushProcessor
     /// </summary>
     private async Task SaveNewEntitiesAsync<T>(
         IReadOnlyList<T> entities, Action<T> add, Func<T, Guid> idOf, Dictionary<Guid, Exception> failures,
-        CancellationToken cancellationToken) where T : class
+        PushState state, CancellationToken cancellationToken) where T : class
     {
         if (entities.Count > 0)
         {
-            await SaveNewEntityRangeAsync(entities, 0, entities.Count, add, idOf, failures, cancellationToken);
+            await SaveNewEntityRangeAsync(entities, 0, entities.Count, add, idOf, failures, state, cancellationToken);
         }
     }
 
     private async Task SaveNewEntityRangeAsync<T>(
         IReadOnlyList<T> entities, int start, int count, Action<T> add, Func<T, Guid> idOf,
-        Dictionary<Guid, Exception> failures, CancellationToken cancellationToken) where T : class
+        Dictionary<Guid, Exception> failures, PushState state, CancellationToken cancellationToken) where T : class
     {
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -230,15 +251,19 @@ public sealed class BillPushProcessor
             if (count == 1)
             {
                 var id = idOf(range[0]);
-                _logger.LogWarning(ex, "云端同步推送：补建 {EntityType} {EntityId} 失败", typeof(T).Name, id);
+                if (state.LogBudget.TryTake())
+                {
+                    _logger.LogWarning(ex, "云端同步推送：补建 {EntityType} {EntityId} 失败", typeof(T).Name, id);
+                }
+
                 failures[id] = ex;
                 return;
             }
         }
 
         var half = count / 2;
-        await SaveNewEntityRangeAsync(entities, start, half, add, idOf, failures, cancellationToken);
-        await SaveNewEntityRangeAsync(entities, start + half, count - half, add, idOf, failures, cancellationToken);
+        await SaveNewEntityRangeAsync(entities, start, half, add, idOf, failures, state, cancellationToken);
+        await SaveNewEntityRangeAsync(entities, start + half, count - half, add, idOf, failures, state, cancellationToken);
     }
 
     // ───────────────────────── 账单：分轮、分批、裁决、保存 ─────────────────────────
@@ -348,7 +373,11 @@ public sealed class BillPushProcessor
             if (count == 1)
             {
                 var index = range[0];
-                _logger.LogError(ex, "云端同步推送：账单保存失败，用户: {UserId}, 账单: {BillId}", state.UserId, state.Bills[index].Id);
+                if (state.LogBudget.TryTake())
+                {
+                    _logger.LogError(ex, "云端同步推送：账单保存失败，用户: {UserId}, 账单: {BillId}", state.UserId, state.Bills[index].Id);
+                }
+
                 state.Fail(index, ex);
                 return;
             }
@@ -441,6 +470,9 @@ public sealed class BillPushProcessor
 
         public int Chunks { get; set; }
 
+        /// <summary>逐条详细记失败日志的额度，见 <see cref="MaxDetailedFailureLogs"/></summary>
+        public FailureLogBudget LogBudget { get; } = new(MaxDetailedFailureLogs);
+
         public void Count(Outcome outcome)
         {
             switch (outcome)
@@ -461,6 +493,30 @@ public sealed class BillPushProcessor
         public void Fail(int index, Exception error)
         {
             Results[index] = new CloudSyncPushItemResult(Bills[index].Id, Failed, null, error.GetUserMessage());
+        }
+    }
+
+    /// <summary>一次推送里「逐条详细记日志」的额度：用完之后只计数（<see cref="Suppressed"/>），最后汇总成一条警告</summary>
+    private sealed class FailureLogBudget
+    {
+        private int _remaining;
+
+        public FailureLogBudget(int limit) => _remaining = limit;
+
+        /// <summary>被额度挡下、没有逐条记录的条数</summary>
+        public int Suppressed { get; private set; }
+
+        /// <summary>还有额度就扣一次并返回 true（该详细记一条）；没有就计入 <see cref="Suppressed"/> 并返回 false</summary>
+        public bool TryTake()
+        {
+            if (_remaining > 0)
+            {
+                _remaining--;
+                return true;
+            }
+
+            Suppressed++;
+            return false;
         }
     }
 
