@@ -1,4 +1,5 @@
 using System.Globalization;
+using Microsoft.Extensions.Logging;
 
 namespace FinanceTracker.Web.Models;
 
@@ -455,6 +456,73 @@ public static class ImportPresentation
 
     /// <summary>没有登录，没法同步（沿用旧页面的文案）</summary>
     public const string SyncNotLoggedInMessage = "导入成功，但当前未登录，请登录后在“我的”页点击“立即同步”";
+
+    // ------------------------------------------------------------------ 失败日志
+
+    /// <summary>失败日志的异常链摘要里，每一层消息最多保留的字符数（非 2xx 的响应体可能是整页 HTML）</summary>
+    public const int LogCauseMessageMaxLength = 200;
+
+    /// <summary>失败日志的异常链摘要最多写几层</summary>
+    public const int LogCauseMaxDepth = 4;
+
+    /// <summary>
+    /// 解析 / 导入失败写进错误日志的级别。被云端明确拒绝的（账本不存在、没有写权限、登录过期、文件内容不对……）
+    /// 是用户看了提示就能自己纠正的业务结果，记 Warning；其余（连不上、请求超时、5xx、没想到的异常）用户只会看到一句笼统的
+    /// 「无法连接云端」或「云端服务暂时不可用」，真实原因只在异常里——而 App 的 Serilog 只落 Error 级（见 MauiProgram），
+    /// 记成 Warning 的话「错误日志」页里永远查不到。
+    /// </summary>
+    public static LogLevel FailureLogLevel(ImportFailure failure)
+    {
+        ArgumentNullException.ThrowIfNull(failure);
+
+        return failure.Rejected ? LogLevel.Warning : LogLevel.Error;
+    }
+
+    /// <summary>
+    /// 失败日志里的规模说明：解析时只知道 CSV 的字符数，导入时还知道预览出来的账单条数
+    /// （请求体的大小与服务端的处理时间都随它们增长，是判断「超时」还是「连不上」的旁证）。
+    /// </summary>
+    public static string FailureLogScale(int csvChars, int? billCount) =>
+        billCount is { } count ? $"{count} 条账单，CSV {csvChars} 字符" : $"CSV {csvChars} 字符";
+
+    /// <summary>
+    /// 异常链的一行摘要，写在失败日志消息的第一行（错误日志的列表行只显示消息的第一行，异常全文要点进详情才看得到）：
+    /// 「TaskCanceledException：The request was canceled due to the configured HttpClient.Timeout of 100 seconds elapsing. ← TimeoutException：The operation was canceled.」。
+    /// 逐层取类型短名与消息的第一行，每层消息有长度上限（<see cref="LogCauseMessageMaxLength"/>），最多 <see cref="LogCauseMaxDepth"/> 层；
+    /// 整串已过 <c>LogSanitizer</c>（去掉换行等控制字符，响应体里的内容不能伪造日志行），可以直接写进日志。
+    /// </summary>
+    public static string DescribeExceptionChain(Exception exception)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+
+        var layers = new List<string>(LogCauseMaxDepth);
+        for (var current = exception; current is not null && layers.Count < LogCauseMaxDepth; current = current.InnerException)
+        {
+            var type = current.GetType().Name;
+            var message = FirstLine(current.Message);
+            layers.Add(message.Length == 0 ? type : $"{type}：{Truncate(message, LogCauseMessageMaxLength)}");
+        }
+
+        return FinanceTracker.Core.Services.LogSanitizer.Clean(string.Join(" ← ", layers));
+    }
+
+    /// <summary>第一行非空文本（去掉首尾空白）；全是空白是空串</summary>
+    private static string FirstLine(string? text)
+    {
+        foreach (var line in (text ?? string.Empty).Split('\n'))
+        {
+            var trimmed = line.Trim();
+            if (trimmed.Length > 0)
+            {
+                return trimmed;
+            }
+        }
+
+        return string.Empty;
+    }
+
+    private static string Truncate(string text, int maxLength) =>
+        text.Length <= maxLength ? text : $"{text[..maxLength]}…";
 
     private static string DateText(DateTime date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 }
